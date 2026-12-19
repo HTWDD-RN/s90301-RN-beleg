@@ -1,0 +1,3 @@
+#!/bin/bash
+# Aufruf: filetransfer server PORT | filetransfer client HOST PORT DATEI [FENSTER] [--fixed-timeout]
+java -cp "$(dirname "$0")/bin" FileCopy "$@"

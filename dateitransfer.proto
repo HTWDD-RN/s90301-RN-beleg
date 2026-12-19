@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package dateitransfer;
+
+option java_package = "dateitransfer";
+option java_outer_classname = "DateitransferProtocol";
+option java_multiple_files = true;
+
+message StartMetadata {
+  string marker = 1; // "Start"
+  uint64 file_size = 2; // maximal 1 TB
+  string file_name = 3; // UTF-8, 1 bis 255 Byte
+}
+
+message TransferStart {
+  StartMetadata metadata = 1;
+  fixed32 metadata_crc32c = 2; // CRC32C über die deterministisch serialisierten Metadaten
+}
+
+message DataChunk {
+  bytes data = 1;
+}
+
+message TransferFinish {
+  fixed32 file_crc32c = 1;
+}
+
+message ClientPacket {
+  uint32 session_id = 1; // Wertebereich 0 bis 65535
+  uint32 sequence_number = 2; // Wertebereich 0 bis 255, modulo 256
+
+  oneof body {
+    TransferStart start = 3;
+    DataChunk data = 4;
+    TransferFinish finish = 5;
+  }
+}
+
+message ServerAck {
+  uint32 session_id = 1;
+  uint32 acknowledged_sequence = 2; // bei GBN kumulativ
+  uint32 receive_window = 3; // maximal 255
+  optional fixed32 file_crc32c = 4; // nur im letzten ACK gesetzt
+}

@@ -1,0 +1,535 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T1]{fontenc}
+\else
+  \usepackage{fontspec}
+\fi
+\usepackage[ngerman]{babel}
+\usepackage[a4paper,margin=22mm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,automata,positioning,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\tikzset{
+  flow/.style={-{Stealth[length=2mm]},thick},
+  inherit/.style={-{Triangle[open]},thick},
+  realize/.style={-{Triangle[open]},dashed,thick},
+  state/.style={
+    draw,rounded corners,align=center,text width=30mm,
+    minimum height=9mm,font=\small
+  },
+  terminal/.style={state,fill=gray!12},
+  decision/.style={
+    diamond,draw,aspect=2,align=center,text width=22mm,
+    inner sep=1pt,font=\small
+  },
+  class/.style={
+    draw,align=left,text width=42mm,inner sep=4pt,
+    font=\scriptsize
+  }
+}
+
+\title{Dokumentation zum UDP-Dateitransfer}
+\author{Jacob Worm}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Bedienung}
+
+Das Programm überträgt Dateien per UDP von einem Java-Client zu einem
+Java-Server. Stop-and-Wait (SW) und Go-Back-N (GBN) sorgen dafür, dass die
+Datei auch bei verlorenen, verspäteten oder vertauschten Paketen ankommt. Eine
+CRC32C prüft am Ende die ganze Datei.
+
+\begin{verbatim}
+./make.sh
+./filetransfer server 3400
+./filetransfer client 127.0.0.1 3400 datei.bin [FENSTER] [--fixed-timeout]
+\end{verbatim}
+
+Das Fenster ist optional (1 bis 100, Standard 1). Fenster 1 bedeutet SW, ein
+größeres Fenster GBN. Der Timeout wird standardmäßig dynamisch berechnet; mit
+\texttt{-{}-fixed-timeout} bleibt er für Vergleiche fest bei einer Sekunde. Der
+Server speichert im aktuellen Verzeichnis. Existiert die Datei schon, hängt er
+eine Zahl an den Basisnamen an (\code{x.txt} wird zu \code{x1.txt}). Der Client
+zeigt etwa jede Sekunde die aktuelle Datenrate und am Ende Zeit und mittlere
+Datenrate. Für Tests mit
+Verlust und Verzögerung dient der \code{ChannelProxy}:
+
+\begin{verbatim}
+java -cp bin utils.ChannelProxy 3341 0.1 0.1 10 127.0.0.1 3400
+\end{verbatim}
+
+Die Parameter sind Proxy-Port, Verlust hin, Verlust zurück, mittlere
+Verzögerung (ms), Server-Host und Server-Port.
+
+\section{Architektur}
+
+\begin{itemize}
+  \item \code{FileCopy} liest die Argumente und startet Client oder Server.
+  \item \code{FileTransfer} (Schnittstelle \code{FT}) ist die Dateischicht:
+        Startpaket, Dateidaten lesen und schreiben, Datei-CRC, freier
+        Dateiname. Bei Fehler oder falscher CRC löscht der Server die Datei.
+  \item \code{StopWait} und \code{GoBackN} (beide über \code{ARQ}, gemeinsame
+        Basis \code{ARQAbst}) kümmern sich um Sessionnummer, Paketnummern,
+        ACKs und Wiederholungen. \code{GoBackN} erbt von \code{StopWait}.
+        Der Server benutzt für SW und GBN denselben Empfänger: Er nimmt nur
+        das erwartete Paket an und bestätigt sonst das letzte gute Paket
+        (kumulatives ACK). Im ACK nennt er das Fenster 100. Das echte Fenster
+        ist das Minimum aus Client-Limit und Server-Angabe.
+  \item \code{utils.Socket} kapselt den UDP-Socket,
+        \code{TimeoutCalculation} berechnet den Timeout.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.95\textwidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \node[class] (copy) at (-5.5,0) {
+    \textbf{FileCopy}\\
+    +\,\code{main(args)}
+  };
+  \node[class] (transfer) at (0,0) {
+    \textbf{FileTransfer}\\
+    -\,\code{arq: ARQ}\\
+    +\,\code{file_req(): boolean}\\
+    +\,\code{file_init(): boolean}
+  };
+  \node[class] (ft) at (5.5,0) {
+    \textbf{\guillemotleft interface\guillemotright\ FT}\\
+    \code{file_req()}\\
+    \code{file_init()}
+  };
+  \node[class] (arq) at (5,-3.2) {
+    \textbf{\guillemotleft interface\guillemotright\ ARQ}\\
+    \code{data_req(data, size, last)}\\
+    \code{data_ind_req(crc...)}\\
+    \code{getBackData()}\\
+    \code{closeConnection()}
+  };
+  \node[class] (base) at (0,-3.2) {
+    \textbf{\textit{ARQAbst}}\\
+    \#\,\code{MTU, maxRetries = 10}\\
+    \#\,\code{sessionID, pNr, backData}\\
+    \#\,\code{serverWindowSize}
+  };
+  \node[class] (sw) at (-5,-6.2) {
+    \textbf{StopWait}\\
+    +\,\code{data_req() / waitForAck()}\\
+    +\,\code{data_ind_req()}\\
+    \textasciitilde\,\code{checkStart() / sendAck()}
+  };
+  \node[class] (socket) at (5,-6.2) {
+    \textbf{utils.Socket}\\
+    +\,\code{sendPacket(bytes)}\\
+    +\,\code{receivePacket()}
+  };
+  \node[class] (timeout) at (0,-6.2) {
+    \textbf{TimeoutCalculation}\\
+    +\,\code{getRtoMillis()}\\
+    +\,\code{onTimeout() / onAck()}
+  };
+  \node[class] (gbn) at (-5,-9) {
+    \textbf{GoBackN}\\
+    -\,\code{window, base}\\
+    +\,\code{data_req()}
+  };
+
+  \draw[flow] (copy) -- node[above,font=\scriptsize]{startet} (transfer);
+  \draw[realize] (transfer) -- (ft);
+  \draw[thick] (transfer.south) -- ++(0,-0.8) -| node[pos=0.25,right,fill=white,font=\scriptsize]{nutzt} (arq.north);
+  \draw[realize] (base.east) -- (arq.west);
+  \draw[inherit] (sw.north) -- node[left,font=\scriptsize]{erbt} (base.south west);
+  \draw[inherit] (gbn.north) -- node[left,font=\scriptsize]{erbt} (sw.south);
+  \draw[thick] ([xshift=-5mm]base.south east) -- ++(0,-0.7) -| node[pos=0.25,above,font=\scriptsize]{Socket} (socket.north);
+  \draw[thick] (base.south) -- node[right,font=\scriptsize]{RTO} (timeout.north);
+\end{tikzpicture}%
+}
+\caption{Klassendiagramm (+ öffentlich, $-$ privat, \# geschützt, \textasciitilde{} Paket; kursiv: abstrakt)}
+\end{figure}
+
+{\sloppy Client und Server nutzen dieselben Klassen. Der Client ruft
+\code{FileTransfer.file_req()} auf und sendet mit \code{StopWait} (Fenster 1)
+oder \code{GoBackN}. Der Server ruft in einer Schleife
+\code{FileTransfer.file_init()} auf und empfängt mit \code{StopWait}.\par}
+
+\section{Übertragungsprotokoll}
+
+Alles läuft in Big-Endian. Ein Datagramm ist höchstens 1400 Byte groß, bei
+3 Byte Kopf bleiben 1397 Byte Nutzdaten. Die Pakete entsprechen der Vorgabe:
+
+\begin{itemize}
+  \item \textbf{Start:} Session (16 Bit), Nummer 0 (8), \code{Start} (5 Byte),
+        Dateilänge (64), Namenslänge (16), Name (UTF-8), CRC32C (32) über alles
+        nach der Paketnummer.
+  \item \textbf{Daten:} Session (16), Nummer (8, modulo 256), Nutzdaten.
+  \item \textbf{Abschluss:} Session, Nummer, CRC32C der ganzen Datei (32).
+  \item \textbf{ACK:} Session, ACK-Nummer (8, kumulativ), Fenster (8); nur im
+        letzten ACK zusätzlich die CRC32C des Servers (32).
+\end{itemize}
+
+Der Server erkennt das Abschlusspaket an der Dateilänge aus dem Startpaket. Er
+behält die Datei nur, wenn seine berechnete CRC zur empfangenen passt. Der
+Client vergleicht die CRC aus dem letzten ACK mit seiner eigenen. Der Server
+bestätigt ein Startpaket mit falscher Kennung, Länge oder CRC nicht. Einen
+unzulässigen Dateinamen (erlaubte Zeichen laut Protokoll) erkennt er erst nach
+dem ACK 0 und bricht dann ab; der Client merkt das beim ersten Datenpaket.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.49\textwidth}
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[y=1.05cm]
+  \node[circle,fill=black,inner sep=1.5pt] (initial) at (0,0) {};
+  \node[state] (start) at (0,-1.2) {Startpaket senden};
+  \node[state] (ack0) at (0,-3) {ACK 0 abwarten};
+  \node[state] (data) at (0,-4.8) {Datenpaket oder\\Sendefenster senden};
+  \node[state] (acks) at (0,-6.6) {Kumulative ACKs abwarten};
+  \node[decision] (more) at (0,-8.4) {Noch Daten?};
+  \node[state] (crc) at (0,-10.2) {CRC-Paket senden};
+  \node[state] (finalack) at (0,-12) {Finales ACK mit\\Server-CRC abwarten};
+  \node[decision] (compare) at (0,-13.8) {CRC gleich?};
+  \node[terminal] (done) at (-2.4,-15.8) {Erfolg};
+  \node[terminal] (abort) at (2.4,-15.8) {Abbruch};
+
+  \draw[flow] (initial) -- (start);
+  \draw[flow] (start) -- (ack0);
+  \draw[flow] (ack0) -- (data);
+  \draw[flow] (data) -- (acks);
+  \draw[flow] (acks) -- (more);
+  \draw[flow] (more) -- node[right,font=\scriptsize]{nein} (crc);
+  \draw[flow] (crc) -- (finalack);
+  \draw[flow] (finalack) -- (compare);
+  \draw[flow] (compare) -- node[above,font=\scriptsize]{ja} (done);
+  \draw[flow] (compare) -- node[above,font=\scriptsize]{nein} (abort);
+  \draw[flow] (more.west) -- ++(-2.2,0) |- node[pos=0.25,left,font=\scriptsize,text width=14mm,align=right]{ja: weitere Daten} (data.west);
+  \draw[flow] (ack0.east) -- ++(1.5,0) |- (start.east);
+  \draw[flow] (acks.east) -- ++(1.5,0) |- (data.east);
+  \draw[flow] (finalack.east) -- ++(1.5,0) |- (crc.east);
+  \node[font=\scriptsize,align=left,text width=20mm,anchor=west] at (3.3,-2.1) {Timeout: Start erneut};
+  \node[font=\scriptsize,align=left,text width=20mm,anchor=west] at (3.3,-5.7) {Timeout: Fenster erneut};
+  \node[font=\scriptsize,align=left,text width=20mm,anchor=west] at (3.3,-11.1) {Timeout: CRC erneut};
+\end{tikzpicture}%
+}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.49\textwidth}
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[y=1.05cm]
+  \node[circle,fill=black,inner sep=1.5pt] (initial) at (0,0) {};
+  \node[state] (wait) at (0,-1.2) {Auf Startpaket warten};
+  \node[decision] (validstart) at (0,-3) {Start und CRC gültig?};
+  \node[state] (prepare) at (0,-4.8) {ACK 0, Zieldatei anlegen};
+  \node[state] (receive) at (0,-6.6) {Erwartetes Datenpaket prüfen,\\schreiben, ACK senden};
+  \node[decision] (more) at (0,-8.5) {Weitere Daten?};
+  \node[state] (crc) at (0,-10.3) {CRC empfangen, finales ACK senden};
+  \node[decision] (validcrc) at (0,-12.2) {CRC korrekt?};
+  \node[state] (publish) at (-2.4,-14.2) {Datei behalten};
+  \node[terminal] (discard) at (2.4,-14.2) {Datei löschen};
+  \node[state] (linger) at (0,-16) {Nachlauf: CRC-Duplikate\\bestätigen, neuer Start beendet ihn};
+
+  \draw[flow] (initial) -- (wait);
+  \draw[flow] (wait) -- (validstart);
+  \draw[flow] (validstart) -- node[right,font=\scriptsize]{ja} (prepare);
+  \draw[flow] (prepare) -- (receive);
+  \draw[flow] (receive) -- (more);
+  \draw[flow] (more) -- node[right,font=\scriptsize]{nein} (crc);
+  \draw[flow] (crc) -- (validcrc);
+  \draw[flow] (validcrc) -- node[above,font=\scriptsize]{ja} (publish);
+  \draw[flow] (validcrc) -- node[above,font=\scriptsize]{nein} (discard);
+  \draw[flow] (publish) -- (linger);
+  \draw[flow] (discard) -- (linger);
+  \draw[flow] (linger.west) -- ++(-3.4,0) |- (wait.west);
+  \draw[flow] (validstart.west) -- ++(-2.5,0) |- node[pos=0.25,left,font=\scriptsize,text width=14mm,align=right]{nein: verwerfen} (wait.west);
+  \draw[flow] (more.west) -- ++(-2.5,0) |- node[pos=0.25,left,font=\scriptsize,text width=14mm,align=right]{ja: nächstes Paket} (receive.west);
+\end{tikzpicture}%
+}
+\end{minipage}
+\caption{Zustandsdiagramme von Client (links) und Server (rechts)}
+\end{figure}
+
+\paragraph{Client.} SW sendet ein Paket und wartet auf dessen ACK. GBN füllt das
+Sendefenster und wertet kumulative ACKs aus. Nach einem Timeout sendet GBN das
+ganze offene Fenster neu. Bleibt ein ACK nach zehn Wiederholungen aus, bricht
+der Client mit Fehlermeldung ab.
+
+\paragraph{Server.} Ein Duplikat oder eine falsche Paketnummer wird mit dem ACK
+des letzten guten Pakets beantwortet. Kommt 65 s lang (60 s maximaler
+Sender-Timeout plus 5 s) kein Paket der eigenen Session, bricht der Server ab
+und löscht die unfertige Datei. Pakete anderer Sessions werden während einer
+Übertragung ignoriert und verlängern die Frist nicht; ein neuer Client
+wiederholt sein Startpaket mit wachsendem Timeout, bis der Server frei ist.
+Nach dem Abschluss bestätigt der Server Wiederholungen des CRC-Pakets noch
+bis zu 65 s lang, damit ein verlorenes letztes ACK nicht zum Abbruch beim
+Client führt. Kommt in dieser Nachlaufzeit ein gültiges Startpaket einer
+anderen Session, endet der Nachlauf sofort, und der Server nimmt diese
+Übertragung an (der Client wiederholt sein Startpaket ohnehin).
+
+\section{Timeout}
+
+Der Timeout startet bei 1 s. Nach jeder gültigen RTT-Messung gilt wie bei TCP
+\(\mathrm{RTO}=\mathrm{SRTT}+4\cdot\mathrm{RTTVAR}\) (Glättung 1/8 und 1/4).
+Der RTO liegt zwischen 100 ms und 60 s. Nach einem Timeout wird er verdoppelt;
+sobald ein ACK Fortschritt bringt, gilt wieder der berechnete Wert. Wiederholte
+Pakete liefern keine RTT-Messung. Die Obergrenze von 60 s ist nötig, weil der
+Hochschulserver seine Nachlaufzeit bei jedem eingehenden Paket neu startet: Erst
+die wachsenden Abstände der Startpaket-Wiederholungen lassen ihn den Nachlauf
+beenden. Mit einer Grenze von 3 s scheiterte der Verbindungsaufbau dort.
+
+\section{Experimente}
+
+Gemessen wurde lokal mit eigenem Client und Server hinter dem
+\code{ChannelProxy}, jeder Punkt dreimal (Mittelwert, Fehlerbalken Min/Max).
+Daten, \code{measure.py} und \code{plot.py} liegen in \code{experiments/}.
+Durchsatz ist Dateigröße durch die Zeit vom Startpaket bis zum finalen ACK.
+
+\paragraph{Wichtig: Verhalten des ChannelProxy.} Er verzögert jedes Paket
+zufällig zwischen 0 und \(2d\), aber alle Pakete einer Richtung nacheinander in
+einem Thread. Pakete werden daher nicht vertauscht, und es kommt im Mittel nur
+ein Paket je \(d\) durch. Der Durchsatz ist deshalb unabhängig vom Fenster auf
+\(\mathrm{Proxy}=\frac{B}{d}(1-p)\) begrenzt, das ist das Doppelte der
+verlustfreien SW-Rate. Diese Grenze ist in den Diagrammen mit eingezeichnet.
+
+\subsection{Durchsatz über der Verzögerung (8.1)}
+
+Mit \(B=1397\) Byte Nutzlast, Verzögerung \(d\) je Richtung und
+\(\mathrm{RTT}=2d\) gilt ohne Verlust \(\mathrm{SW}=B/\mathrm{RTT}\) und
+\(\mathrm{GBN}=\mathrm{SR}=W\,B/\mathrm{RTT}\) mit \(W=10\). Gemessen wurde mit
+50 KiB, dynamischem Timeout, SW (Fenster 1) und GBN (Fenster 10).
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+\(d\) (ms) & SW gem. & SW Theorie & GBN gem. & GBN/SR Theorie & Proxy-Grenze\\
+\midrule
+0 & 1\,604,36 & -- & 3\,712,61 & -- & --\\
+10 & 62,24 & 68,21 & 112,80 & 682,13 & 136,43\\
+20 & 34,64 & 34,11 & 56,79 & 341,06 & 68,21\\
+30 & 22,93 & 22,74 & 37,92 & 227,38 & 45,48\\
+40 & 16,15 & 17,05 & 27,13 & 170,53 & 34,11\\
+50 & 12,58 & 13,64 & 21,36 & 136,43 & 27,29\\
+60 & 10,59 & 11,37 & 19,09 & 113,69 & 22,74\\
+70 & 8,70 & 9,74 & 16,65 & 97,45 & 19,49\\
+80 & 8,01 & 8,53 & 14,30 & 85,27 & 17,05\\
+90 & 6,68 & 7,58 & 12,29 & 75,79 & 15,16\\
+100 & 6,24 & 6,82 & 8,92 & 68,21 & 13,64\\
+\bottomrule
+\end{tabular}
+
+{\footnotesize Alle Werte in KiB/s.}
+\end{center}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{../experiments/throughput-delay.pdf}
+\caption{Durchsatz über der Verzögerung (logarithmische Achse)}
+\end{figure}
+
+SW liegt bis zu 12 \% unter der Theorie, wegen Startpaket, CRC-Paket und
+Rechenzeit. GBN bleibt weit unter der Theorie für \(W=10\), erreicht aber
+knapp die Proxy-Grenze, also das 1,4- bis 1,9-Fache von SW: Der Proxy hält die
+Pakete eines Fensters hintereinander auf. Bei 100 ms gab es in einem GBN-Lauf
+unnötige Timeouts (84 Wiederholungen), daher der große Fehlerbalken. Bei 0 ms
+dauert die Übertragung nur 10 bis 80 ms, deshalb streuen die Werte stark.
+
+\subsection{Durchsatz über der Verlustrate (8.1)}
+
+Bei 10 ms Verzögerung wurde in beiden Richtungen dieselbe Verlustrate \(p\)
+eingestellt. Ein Paket/ACK-Zyklus geht mit \(P=1-(1-p)^2\) verloren. Mit
+\(R=1397/(0{,}020\cdot1024)\approx 68{,}21\) KiB/s (SW ohne Verlust) wurden die
+üblichen Näherungen \(\mathrm{SW}=R(1-P)\), \(\mathrm{SR}=10R(1-P)\) und
+\(\mathrm{GBN}=10R/(1+10P/(1-P))\) (nach MIT 16.36, Lecture 18) benutzt.
+Gemessen wurde mit 10 KiB (8 Datenpakete) und festem 1-s-Timeout, weil ein
+Verlust dann genau 1 s kostet und die Messung kurz bleibt. Da jeder verlorene
+Zyklus den Timeout \(T=1\) s statt einer RTT kostet, kommt für SW das Modell
+\(\mathrm{SW}_T=B/(\mathrm{RTT}+\frac{P}{1-P}T)\) dazu.
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrrrrrr@{}}
+\toprule
+\(p\) & SW gem. & SW\(_T\) & SW Th. & GBN gem. & GBN Th. & SR Th. & Proxy\\
+\midrule
+0 \%  & 43,84 & 68,21 & 68,21 & 68,15 & 682,13 & 682,13 & 136,43\\
+10 \% & 4,03 & 5,36 & 55,25 & 27,29 & 203,88 & 552,52 & 122,78\\
+20 \% & 1,97 & 2,34 & 43,66 & 48,04 & 102,96 & 436,56 & 109,14\\
+30 \% & 1,48 & 1,29 & 33,42 & 2,87 & 59,79 & 334,24 & 95,50\\
+40 \% & 0,62 & 0,76 & 24,56 & 1,49 & 36,33 & 245,57 & 81,86\\
+50 \% & 0,40\(^*\) & 0,45 & 17,05 & 0,61 & 22,00 & 170,53 & 68,21\\
+\bottomrule
+\end{tabular}
+
+{\footnotesize KiB/s, Mittel aus 3 Läufen. \(^*\)nur 1 von 3 Läufen erfolgreich
+(2 brachen nach 10 Wiederholungen ab). Alle anderen 34 Läufe waren
+erfolgreich. Die Läufe bei 40 und 50 \% entstanden mit einer früheren
+Programmversion, bei der ein neues Startpaket den Server übernehmen konnte.}
+\end{center}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{../experiments/throughput-loss.pdf}
+\caption{Durchsatz über der Verlustrate (logarithmische Achse)}
+\end{figure}
+
+Die klassischen Näherungen nehmen an, dass ein Verlust nur eine RTT kostet; die
+Messung liegt deshalb bis zu zwei Größenordnungen darunter. Das Modell
+SW\(_T\) passt dagegen gut (meist unter 25 \% Abweichung): Bei Verlust bestimmt
+fast nur die Timeout-Wartezeit den Durchsatz. GBN ist bei Verlust schneller als
+SW, weil ein Timeout das ganze Fenster auf einmal wiederholt und kumulative ACKs
+verlorene ACKs ausgleichen. Bei nur 8 Paketen streuen die GBN-Werte stark
+(ein Lauf ohne Verlust 0,15 s, mit einem Verlust über 1 s); das erklärt auch,
+warum der Wert bei 20 \% über dem bei 10 \% liegt. Bei 50 \% gelingt ein Zyklus
+nur mit 25 \%, daher erreichte SW in 2 von 3 Läufen die Wiederholungsgrenze.
+
+\subsection{Asymmetrische Störungen (8.2)}
+
+50 KiB, 10 ms, 10 \% Verlust nur in einer Richtung, dynamischer Timeout, Mittel
+aus 3 Läufen. Alle Dateien kamen korrekt an.
+
+\begin{itemize}
+  \item Nur Hinweg (Daten): SW 38,74 KiB/s (4,0 Wiederholungen), GBN
+        56,30 KiB/s (18,0 Wiederholungen).
+  \item Nur Rückweg (ACKs): SW 38,33 KiB/s (4,0 Wiederholungen), GBN
+        109,83 KiB/s (0 Wiederholungen).
+\end{itemize}
+
+Bei SW ist es egal, welche Richtung Pakete verliert: Es läuft immer ein Timeout
+ab. Bei GBN ersetzt das nächste kumulative ACK ein verlorenes ACK, das kostet
+nichts. Ein verlorenes Datenpaket dagegen lässt den Empfänger alle folgenden
+Pakete verwerfen, und das ganze Fenster wird wiederholt. GBN ist deshalb auf
+dem Hinweg nur etwa 1,5-mal so schnell wie SW.
+
+\subsection{Fester und dynamischer Timeout (8.3)}
+
+Datei mit 4\,229\,804 Byte, Fenster 10, 1 \% Verlust je Richtung, 10 ms. Mit
+festem 1-s-Timeout dauerte der Lauf 67,36 s (350 Wiederholungen), mit
+dynamischem Timeout 37,93 s (330 Wiederholungen), also rund 44 \% weniger. Der
+dynamische Timeout wartet nach einem Verlust nur etwa eine RTT (mindestens
+100 ms) statt einer Sekunde. Beide Dateien waren hash-identisch zur Quelle. Es
+ist nur ein einzelner Lauf.
+
+\subsection{Big-Endian und Robustheit (8.4, 8.5)}
+
+Der Wireshark-Mitschnitt \code{doc/wireshark-big-endian.pcapng} zeigt sechs
+Datagramme für \code{t.txt} (10 Byte, Fenster 10). Im Startpaket stehen
+Session \code{6d d6}, Paketnummer \code{00}, Dateilänge
+\code{00 00 00 00 00 00 00 0a}, Namenslänge \code{00 05} und CRC \code{5f 0a 1b 8c}.
+Das CRC-Paket enthält \code{6d d6 02 f3 db d4 fe}, das finale ACK
+\code{6d d6 02 64} und dieselben CRC-Bytes. Damit ist Big-Endian bestätigt. Die
+Datei passt in ein Datenpaket und zeigt daher kein volles Fenster. Der
+Mitschnitt stammt von einer früheren Version; die Paketformate sind gleich
+geblieben.
+
+Für die Robustheit wurden selbst gebaute Pakete an den Server geschickt. Das
+Verhalten passt zum Zustandsdiagramm des Servers:
+\begin{itemize}
+  \item 1-Byte-Datagramm, Startpaket mit falscher CRC, Datenpaket einer
+        fremden Session: verworfen, kein ACK.
+  \item Gültiges Startpaket: ACK 0. Falsche Paketnummer (5 statt 1): ACK 0.
+  \item Datenpaket 1 und sein Duplikat: jeweils ACK 1, Daten nur einmal
+        geschrieben.
+  \item CRC-Paket und seine Wiederholung: jeweils das finale ACK mit Server-CRC.
+\end{itemize}
+
+\subsection{Tests mit der Hochschulumgebung}
+
+Am 18.12.2026 mit einer 20\,000-Byte-Datei, Fenster 1 und 10. In allen fünf
+Szenarien war die Übertragung erfolgreich und die Datei hash-identisch: lokal
+ohne Fehler, lokal mit ChannelProxy (10 \% Verlust), über den Hochschulproxy
+idefix:3341, zum Hochschulserver idefix:3333 und zu idefix:3340 (10 \% Verlust).
+
+\section{Protocol-Buffers-Entwurf}
+
+\code{dateitransfer.proto} beschreibt Nachrichten für Start, Daten, Abschluss und
+ACK. Die Java-Klassen entstehen mit\\
+\code{protoc --proto_path=. --java_out=generated-java dateitransfer.proto}\\
+und liegen in \code{generated-java/}. Der Entwurf ist nicht implementiert; Client
+und Server nutzen das vorgegebene Protokoll.
+
+\section{Lernportfolio}
+
+\begin{itemize}
+  \item Zuerst habe ich Dateischicht und ARQ getrennt. Metadaten und CRC liegen
+        in \code{FileTransfer}, Nummern, ACKs und Wiederholungen in der ARQ-Schicht.
+  \item GBN war bei Verzögerung nicht automatisch viel schneller. Der Grund
+        war der ChannelProxy, der Pakete nacheinander verzögert; das habe ich
+        erst bei der Auswertung gemerkt.
+  \item Bei 40 und 50 \% Verlust scheiterten fast alle Läufe, weil der Server
+        nach einem abgebrochenen Client 65 s blockiert war. Als Lösung ließ ich
+        ein neues Startpaket die laufende Übertragung ablösen. Später habe ich
+        das wieder entfernt, weil es einem zweiten Client erlaubt, eine
+        laufende Übertragung zu stören. Jetzt wiederholt der neue Client sein
+        Startpaket mit wachsendem Timeout. Die Verlustmessung stammt noch aus
+        der früheren Version.
+  \item Der dynamische Timeout verdoppelt sich bei Verlusten in Folge bis auf
+        60 s. Deshalb nutzt die Verlustmessung den festen Timeout.
+  \item Der Test gegen idefix:3340 scheiterte, weil der RTO nach
+        wiederholten Startpaketen auf 32 s stand und dort blieb (wiederholte
+        Pakete liefern keine RTT). Seitdem setzt jedes ACK mit Fortschritt den
+        RTO zurück. Eine Obergrenze von 3 s ging nicht (siehe Abschnitt 4).
+  \item Zum Schluss habe ich den Code von rund 1500 auf rund 1150 Zeilen
+        vereinfacht. Die Paketformate blieben gleich.
+\end{itemize}
+
+\section{Probleme, Grenzen und Verbesserungen}
+
+\paragraph{Grenzen.}
+\begin{itemize}
+  \item Jeder Messpunkt hat nur drei Läufe, der Timeout-Vergleich nur einen.
+        Bei kleinen Dateien und hohem Verlust streuen die Werte stark.
+  \item Der Server bedient nur einen Client gleichzeitig. Ein zweiter Client
+        muss warten und sein Startpaket wiederholen.
+  \item GBN wiederholt bei Verlust das ganze Fenster. Selective Repeat ist nicht
+        implementiert und nur als Theoriekurve enthalten.
+  \item Bei sehr hohem Verlust bricht die Übertragung nach zehn Wiederholungen
+        ab. Das ist die vorgesehene Grenze.
+  \item CRC32C erkennt Übertragungsfehler, schützt aber nicht vor Manipulation.
+        Es gibt keine Verschlüsselung.
+\end{itemize}
+
+\paragraph{Verbesserungen am Protokoll.}
+\begin{itemize}
+  \item Datenpakete haben keine eigene Prüfsumme; ein Fehler fällt erst bei der
+        Datei-CRC am Ende auf, dann muss alles neu übertragen werden.
+  \item Die 8-Bit-Paketnummer begrenzt das Fenster und lässt späte Duplikate
+        nach 256 Paketen wie neue Pakete aussehen. 16 Bit wären besser.
+  \item Es gibt keine negative Antwort. Lehnt der Server ein Startpaket ab,
+        merkt der Client das erst nach zehn Wiederholungen.
+  \item Ob ein ACK eine CRC enthält, sieht man nur an der Länge. Ein Flag wäre
+        eindeutiger (der Hochschulserver hängt die CRC an jedes ACK an).
+  \item Nachlaufzeit des Servers und Verhalten bei einem zweiten Startpaket
+        sind nicht festgelegt und sollten in der Spezifikation stehen.
+  \item Die 16-Bit-Sessionnummer lässt sich erraten.
+\end{itemize}
+
+\paragraph{Verbesserungen an der Belegaufgabe.}
+\begin{itemize}
+  \item Der ChannelProxy sollte jedes Paket unabhängig verzögern, sonst kann
+        ein Fensterprotokoll seinen Vorteil nicht zeigen.
+  \item Der Hochschulserver bedient nur einen Nutzer und hält den Zustand nach
+        jeder Übertragung offen. Ein folgender Transfer wartet bis zu etwa
+        einer Minute auf das erste ACK. Mehrere Testserver würden das Testen
+        vor der Abgabe erleichtern.
+\end{itemize}
+
+\section{Hilfsmittel}
+
+Als Hilfsmittel habe ich Claude Code (KI-Assistent von Anthropic) genutzt, und
+zwar für Fehlersuche, Formulierungen, Optimierung und als Ansprechpartner bei
+Fragen, ähnlich wie eine Dozentin, ein Dozent oder ein Kommilitone. Die
+vorgegebenen Klassen stammen aus der Aufgabenstellung.
+
+\end{document}
